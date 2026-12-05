@@ -1,190 +1,201 @@
 #!/usr/bin/env python3
 """
-Telegram Channel Copier Bot (чистый Bot API)
-Безопасная версия — работает только через токен бота.
-Бот должен быть администратором в исходном канале.
+Русскоязычные новости бизнеса и экономики в Telegram-канал.
+Одна публикация каждые N минут, источник в конце поста.
 """
 
 import asyncio
+import html
 import logging
 import os
 import re
-from typing import Optional
+import sqlite3
+from datetime import datetime, timezone
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message, ContentType
-from aiogram.enums import ParseMode
+import feedparser
+from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# ==================== Конфигурация ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-SOURCE_CHANNEL_ID = int(os.getenv("SOURCE_CHANNEL_ID", "0"))
 TARGET_CHANNEL_ID = int(os.getenv("TARGET_CHANNEL_ID", "0"))
-
+POST_INTERVAL_MINUTES = int(os.getenv("POST_INTERVAL_MINUTES", "15"))
+ENABLE_PARAPHRASE = os.getenv("ENABLE_PARAPHRASE", "false").lower() in ("true", "1", "yes")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL")
-ENABLE_PARAPHRASE = os.getenv("ENABLE_PARAPHRASE", "true").lower() in ("true", "1", "yes")
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL") or None
 
-# ======================================================
+FEEDS = [
+    ("Ведомости", "https://www.vedomosti.ru/rss/rubric/economics"),
+    ("Ведомости", "https://www.vedomosti.ru/rss/rubric/business"),
+    ("Коммерсантъ", "https://www.kommersant.ru/RSS/section-economics.xml"),
+    ("Коммерсантъ", "https://www.kommersant.ru/RSS/section-business.xml"),
+]
+
+DB_PATH = "seen.sqlite"
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-logger = logging.getLogger(__name__)
-
-bot = Bot(
-    token=BOT_TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-)
-dp = Dispatcher()
+log = logging.getLogger("newsbot")
 
 
-async def paraphrase_text(text: str) -> str:
-    """Лёгкое перефразирование текста."""
-    if not text or not text.strip():
-        return text
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS seen (url TEXT PRIMARY KEY, posted_at TEXT)"
+    )
+    return conn
 
+
+def is_seen(conn: sqlite3.Connection, url: str) -> bool:
+    row = conn.execute("SELECT 1 FROM seen WHERE url = ?", (url,)).fetchone()
+    return row is not None
+
+
+def mark_seen(conn: sqlite3.Connection, url: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO seen (url, posted_at) VALUES (?, ?)",
+        (url, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+
+
+def strip_html(text: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def collect_items() -> list[dict]:
+    items: list[dict] = []
+    for source, url in FEEDS:
+        try:
+            parsed = feedparser.parse(url)
+        except Exception as exc:
+            log.warning("Не удалось прочитать %s: %s", url, exc)
+            continue
+        if getattr(parsed, "bozo", False) and not parsed.entries:
+            log.warning("Пустая или битая лента %s", url)
+            continue
+        for entry in parsed.entries[:20]:
+            link = (entry.get("link") or "").strip()
+            title = strip_html(entry.get("title") or "")
+            summary = strip_html(
+                entry.get("summary") or entry.get("description") or ""
+            )
+            if not link or not title:
+                continue
+            published = entry.get("published_parsed") or entry.get("updated_parsed")
+            stamp = 0
+            if published:
+                try:
+                    stamp = int(datetime(*published[:6], tzinfo=timezone.utc).timestamp())
+                except Exception:
+                    stamp = 0
+            items.append(
+                {
+                    "source": source,
+                    "url": link,
+                    "title": title,
+                    "summary": summary[:700],
+                    "stamp": stamp,
+                }
+            )
+    items.sort(key=lambda x: x["stamp"], reverse=True)
+    return items
+
+
+async def paraphrase(title: str, summary: str) -> tuple[str, str]:
     if not ENABLE_PARAPHRASE or not OPENAI_API_KEY:
-        return text
-
+        return title, summary
     try:
         from openai import AsyncOpenAI
 
         kwargs = {"api_key": OPENAI_API_KEY}
         if OPENAI_BASE_URL:
             kwargs["base_url"] = OPENAI_BASE_URL
-
         client = AsyncOpenAI(**kwargs)
-
         prompt = (
-            "Перепиши следующий текст на русском языке, сохранив смысл, стиль и тон. "
-            "Измени формулировки и синонимы так, чтобы текст выглядел оригинальным. "
-            "Не добавляй ничего лишнего. Сохрани эмодзи, хештеги и ссылки.\n\n"
-            f"Текст:\n{text}"
+            "Перепиши новость на русском. Смысл не меняй. "
+            "Верни две строки: сначала заголовок, затем короткий текст до 400 символов. "
+            "Без вступлений и без ссылки на источник.\n\n"
+            f"Заголовок: {title}\nТекст: {summary}"
         )
-
         response = await client.chat.completions.create(
             model=OPENAI_MODEL,
-            messages=[
-                {"role": "system", "content": "Ты аккуратно перефразируешь тексты."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.7,
-            max_tokens=2000,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.5,
+            max_tokens=400,
         )
-
-        result = response.choices[0].message.content.strip()
-        logger.info("Текст успешно перефразирован")
-        return result
-
-    except Exception as e:
-        logger.warning(f"Ошибка перефразирования: {e}. Использую оригинал.")
-        return text
-
-
-def clean_text(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+        text = (response.choices[0].message.content or "").strip()
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return title, summary
+        new_title = lines[0]
+        new_summary = " ".join(lines[1:]).strip() or summary
+        return new_title, new_summary
+    except Exception as exc:
+        log.warning("Перефраз не сработал: %s", exc)
+        return title, summary
 
 
-@dp.channel_post()
-async def handle_channel_post(message: Message):
-    """Обработка новых постов из исходного канала."""
+def format_post(title: str, summary: str, source: str, url: str) -> str:
+    parts = [f"<b>{html.escape(title)}</b>"]
+    if summary and summary.lower() != title.lower():
+        parts.append("")
+        parts.append(html.escape(summary))
+    parts.append("")
+    parts.append(f"Источник: {html.escape(source)}")
+    parts.append(html.escape(url))
+    return "\n".join(parts)
 
-    # Проверяем, что пост пришёл именно из нужного канала
-    if message.chat.id != SOURCE_CHANNEL_ID:
-        return
 
-    logger.info(f"Получен новый пост (id={message.message_id}) из {message.chat.title}")
+async def publish_one(bot: Bot, conn: sqlite3.Connection) -> bool:
+    for item in collect_items():
+        if is_seen(conn, item["url"]):
+            continue
+        title, summary = await paraphrase(item["title"], item["summary"])
+        text = format_post(title, summary, item["source"], item["url"])
+        if len(text) > 4000:
+            text = text[:3990] + "…"
+        await bot.send_message(chat_id=TARGET_CHANNEL_ID, text=text, disable_web_page_preview=False)
+        mark_seen(conn, item["url"])
+        log.info("Опубликовано: %s | %s", item["source"], title[:80])
+        return True
+    log.info("Новых новостей нет")
+    return False
 
-    original_text = message.text or message.caption or ""
-    text = clean_text(original_text)
 
-    if text:
-        text = await paraphrase_text(text)
+async def main() -> None:
+    if not BOT_TOKEN or not TARGET_CHANNEL_ID:
+        raise SystemExit("Заполни BOT_TOKEN и TARGET_CHANNEL_ID в .env")
+
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    conn = db()
+    interval = max(1, POST_INTERVAL_MINUTES) * 60
+    log.info("Старт. Интервал %s мин, канал %s", POST_INTERVAL_MINUTES, TARGET_CHANNEL_ID)
 
     try:
-        # Копируем пост в целевой канал
-        if message.photo:
-            # Берём самое большое фото
-            photo = message.photo[-1]
-            await bot.send_photo(
-                chat_id=TARGET_CHANNEL_ID,
-                photo=photo.file_id,
-                caption=text if text else None,
-            )
-        elif message.video:
-            await bot.send_video(
-                chat_id=TARGET_CHANNEL_ID,
-                video=message.video.file_id,
-                caption=text if text else None,
-            )
-        elif message.document:
-            await bot.send_document(
-                chat_id=TARGET_CHANNEL_ID,
-                document=message.document.file_id,
-                caption=text if text else None,
-            )
-        elif message.animation:
-            await bot.send_animation(
-                chat_id=TARGET_CHANNEL_ID,
-                animation=message.animation.file_id,
-                caption=text if text else None,
-            )
-        elif message.audio:
-            await bot.send_audio(
-                chat_id=TARGET_CHANNEL_ID,
-                audio=message.audio.file_id,
-                caption=text if text else None,
-            )
-        elif message.voice:
-            await bot.send_voice(
-                chat_id=TARGET_CHANNEL_ID,
-                voice=message.voice.file_id,
-                caption=text if text else None,
-            )
-        elif text:
-            # Просто текст
-            await bot.send_message(
-                chat_id=TARGET_CHANNEL_ID,
-                text=text,
-            )
-        else:
-            logger.info("Пустое сообщение — пропущено")
-            return
-
-        logger.info("Пост успешно опубликован в целевой канал")
-
-    except Exception as e:
-        logger.error(f"Ошибка при публикации: {e}")
-
-
-async def main():
-    if not BOT_TOKEN or not SOURCE_CHANNEL_ID or not TARGET_CHANNEL_ID:
-        logger.error("Заполни BOT_TOKEN, SOURCE_CHANNEL_ID и TARGET_CHANNEL_ID в .env!")
-        return
-
-    logger.info("Запуск бота (Bot API версия)...")
-    logger.info(f"Источник: {SOURCE_CHANNEL_ID}")
-    logger.info(f"Цель:     {TARGET_CHANNEL_ID}")
-
-    # Удаляем вебхук на всякий случай (если был)
-    await bot.delete_webhook(drop_pending_updates=True)
-
-    logger.info("Бот запущен и слушает посты. Нажми Ctrl+C для остановки.")
-    await dp.start_polling(bot)
+        while True:
+            try:
+                await publish_one(bot, conn)
+            except Exception as exc:
+                log.error("Ошибка публикации: %s", exc)
+            await asyncio.sleep(interval)
+    finally:
+        conn.close()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Бот остановлен.")
+        log.info("Остановлено")
