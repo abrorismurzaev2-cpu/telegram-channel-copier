@@ -1,0 +1,36 @@
+# Сессии Telegram — НИКОГДА не коммить!
+*.session
+*.session-journal
+
+# Окружение
+.env
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Временные файлы медиа
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.mov
+*.pdf
+*.doc
+*.docx
