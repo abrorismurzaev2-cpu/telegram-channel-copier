@@ -8,4 +8,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Publish one news item
-        run: curl -fsS --max-time 60 "https://biznes-news.vercel.app/api/cron"
+        run: curl -fsS --max-time 90 "https://biznes-news.vercel.app/api/cron"
